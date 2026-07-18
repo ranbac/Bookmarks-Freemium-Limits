@@ -1,0 +1,252 @@
+/**
+ * UM User Bookmarks – Freemium Limits (PMPro) v2.0.0
+ *
+ * KIẾN TRÚC AN TOÀN (khác v1.2.0):
+ * - 100% logic chỉ chạy trong request admin-ajax (wp_doing_ajax()).
+ * - Không hook the_content / the_post / plugins_loaded toàn cục
+ *   → không thể xung đột với td-composer / glossary-by-codeat-premium
+ *   trong trình soạn thảo bài viết.
+ * - Chặn ở priority 1, TRƯỚC handler của plugin (priority 10),
+ *   wp_send_json_error() sẽ die nên plugin không bao giờ chạy tiếp.
+ *
+ * Cài qua WPCode: PHP Snippet, chạy "Everywhere" (an toàn vì tự thoát
+ * ngay nếu không phải AJAX).
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+/* ============ CẤU HÌNH ============ */
+
+// Số thư mục tối đa cho user Free.
+if ( ! defined( 'UMBFL_FREE_MAX_FOLDERS' ) ) {
+	define( 'UMBFL_FREE_MAX_FOLDERS', 1 );
+}
+
+// Số bookmark tối đa mỗi thư mục cho user Free.
+if ( ! defined( 'UMBFL_FREE_MAX_BOOKMARKS_PER_FOLDER' ) ) {
+	define( 'UMBFL_FREE_MAX_BOOKMARKS_PER_FOLDER', 20 );
+}
+
+// Số bookmark hồ sơ (profile) tối đa cho user Free. 0 = không giới hạn.
+if ( ! defined( 'UMBFL_FREE_MAX_PROFILE_BOOKMARKS' ) ) {
+	define( 'UMBFL_FREE_MAX_PROFILE_BOOKMARKS', 0 );
+}
+
+// User Free có được tạo thư mục RIÊNG TƯ không? (false = Premium-only)
+if ( ! defined( 'UMBFL_FREE_ALLOW_PRIVATE_FOLDER' ) ) {
+	define( 'UMBFL_FREE_ALLOW_PRIVATE_FOLDER', true );
+}
+
+// Các cấp PMPro được coi là Premium. Mảng rỗng = BẤT KỲ cấp active nào.
+// Ví dụ: array( 2, 3 )
+if ( ! defined( 'UMBFL_PREMIUM_LEVELS' ) ) {
+	define( 'UMBFL_PREMIUM_LEVELS', array() );
+}
+
+/* ============ CHỈ ĐĂNG KÝ HOOK TRONG ADMIN-AJAX ============ */
+
+add_action( 'admin_init', function () {
+
+	if ( ! wp_doing_ajax() ) {
+		return; // Không phải AJAX → thoát ngay, không đăng ký gì cả.
+	}
+
+	// Chỉ quan tâm 3 action của UM User Bookmarks.
+	$action = isset( $_REQUEST['action'] ) ? sanitize_key( $_REQUEST['action'] ) : '';
+	$guarded = array( 'um_bookmarks_add', 'um_bookmarks_folder_add', 'um_bookmarks_add_profile' );
+	if ( ! in_array( $action, $guarded, true ) ) {
+		return;
+	}
+
+	// Thiếu dependency → để plugin gốc tự xử lý, không chặn gì.
+	if ( ! function_exists( 'UM' ) || ! function_exists( 'pmpro_hasMembershipLevel' ) ) {
+		return;
+	}
+
+	// Priority 1 < 10 (handler của plugin) → ta chạy trước.
+	add_action( 'wp_ajax_um_bookmarks_add', 'umbfl_guard_add_bookmark', 1 );
+	add_action( 'wp_ajax_um_bookmarks_folder_add', 'umbfl_guard_add_folder', 1 );
+	add_action( 'wp_ajax_um_bookmarks_add_profile', 'umbfl_guard_add_profile', 1 );
+}, 1 );
+
+/* ============ HELPER ============ */
+
+/**
+ * User có phải Premium không?
+ */
+function umbfl_is_premium( $user_id ) {
+	if ( user_can( $user_id, 'manage_options' ) ) {
+		return true; // Admin luôn không giới hạn.
+	}
+
+	$levels = apply_filters( 'umbfl_premium_levels', UMBFL_PREMIUM_LEVELS );
+
+	if ( empty( $levels ) ) {
+		// Bất kỳ cấp membership active nào cũng là Premium.
+		return (bool) pmpro_hasMembershipLevel( null, $user_id );
+	}
+
+	return (bool) pmpro_hasMembershipLevel( $levels, $user_id );
+}
+
+/**
+ * Lấy dữ liệu bookmark hiện tại của user.
+ */
+function umbfl_get_bookmarks( $user_id ) {
+	$b = get_user_meta( $user_id, '_um_user_bookmarks', true );
+	return ( ! empty( $b ) && is_array( $b ) ) ? $b : array();
+}
+
+/**
+ * Tính slug thư mục GIỐNG HỆT cách plugin tính (class-bookmark-ajax.php).
+ */
+function umbfl_folder_slug( $folder_name, $user_id ) {
+	if ( preg_match( '/^[\p{Latin}\d\-_ ]+$/i', $folder_name ) ) {
+		return sanitize_title( $folder_name );
+	}
+	return $user_id . '_' . substr( md5( $folder_name ), 0, 8 );
+}
+
+/**
+ * Thông báo lỗi khi vượt giới hạn (filter được).
+ */
+function umbfl_limit_message( $type ) {
+	switch ( $type ) {
+		case 'folders':
+			$msg = sprintf(
+				'Gói Miễn phí chỉ được tạo tối đa %d thư mục. Vui lòng nâng cấp VIP để tạo thư mục không giới hạn.',
+				UMBFL_FREE_MAX_FOLDERS
+			);
+			break;
+		case 'bookmarks':
+			$msg = sprintf(
+				'Gói Miễn phí chỉ lưu được tối đa %d bookmark mỗi thư mục. Vui lòng nâng cấp VIP để lưu không giới hạn.',
+				UMBFL_FREE_MAX_BOOKMARKS_PER_FOLDER
+			);
+			break;
+		case 'private':
+			$msg = 'Thư mục riêng tư là tính năng dành cho thành viên VIP. Vui lòng nâng cấp VIP.';
+			break;
+		case 'profiles':
+			$msg = sprintf(
+				'Gói Miễn phí chỉ lưu được tối đa %d hồ sơ. Vui lòng nâng cấp VIP.',
+				UMBFL_FREE_MAX_PROFILE_BOOKMARKS
+			);
+			break;
+		default:
+			$msg = 'Bạn đã đạt giới hạn của gói Miễn phí. Vui lòng nâng cấp VIP.';
+	}
+
+	return apply_filters( 'umbfl_limit_message', $msg, $type );
+}
+
+/* ============ GUARD 1: THÊM BOOKMARK (có thể kèm tạo folder mới) ============ */
+
+function umbfl_guard_add_bookmark() {
+	// Nonce sai / chưa login → im lặng, để handler gốc trả lỗi chuẩn của nó.
+	if ( empty( $_POST['_wpnonce'] ) || ! wp_verify_nonce( $_POST['_wpnonce'], 'um_user_bookmarks_new_bookmark' ) ) {
+		return;
+	}
+	if ( ! is_user_logged_in() || empty( $_POST['_um_user_bookmarks_folder'] ) ) {
+		return;
+	}
+
+	$user_id = get_current_user_id();
+	if ( umbfl_is_premium( $user_id ) ) {
+		return;
+	}
+
+	$is_new      = ! empty( $_POST['is_new'] );
+	$is_private  = ! empty( $_POST['is_private'] );
+	$post_id     = isset( $_POST['post_id'] ) ? absint( $_POST['post_id'] ) : 0;
+	$folder_name = sanitize_text_field( wp_unslash( $_POST['_um_user_bookmarks_folder'] ) );
+	$folder_slug = umbfl_folder_slug( $folder_name, $user_id );
+
+	$bookmarks = umbfl_get_bookmarks( $user_id );
+
+	// 1) Tạo folder mới ngay trong lúc thêm bookmark → tính vào giới hạn folder.
+	if ( $is_new && ! isset( $bookmarks[ $folder_slug ] ) ) {
+		if ( count( $bookmarks ) >= UMBFL_FREE_MAX_FOLDERS ) {
+			wp_send_json_error( umbfl_limit_message( 'folders' ) );
+		}
+		if ( $is_private && ! UMBFL_FREE_ALLOW_PRIVATE_FOLDER ) {
+			wp_send_json_error( umbfl_limit_message( 'private' ) );
+		}
+		return; // Folder mới hợp lệ, bookmark đầu tiên → cho qua.
+	}
+
+	// 2) Thêm vào folder có sẵn → kiểm tra số bookmark trong folder đó.
+	if ( isset( $bookmarks[ $folder_slug ]['bookmarks'] ) && is_array( $bookmarks[ $folder_slug ]['bookmarks'] ) ) {
+		$current = $bookmarks[ $folder_slug ]['bookmarks'];
+
+		// Post đã có trong folder → chỉ cập nhật lại, không tăng số lượng → cho qua.
+		if ( $post_id && isset( $current[ $post_id ] ) ) {
+			return;
+		}
+
+		if ( count( $current ) >= UMBFL_FREE_MAX_BOOKMARKS_PER_FOLDER ) {
+			wp_send_json_error( umbfl_limit_message( 'bookmarks' ) );
+		}
+	}
+}
+
+/* ============ GUARD 2: TẠO FOLDER MỚI ============ */
+
+function umbfl_guard_add_folder() {
+	if ( empty( $_POST['_wpnonce'] ) || ! wp_verify_nonce( $_POST['_wpnonce'], 'um_user_bookmarks_new_bookmark_folder' ) ) {
+		return;
+	}
+	if ( ! is_user_logged_in() ) {
+		return;
+	}
+
+	$user_id = get_current_user_id();
+	if ( umbfl_is_premium( $user_id ) ) {
+		return;
+	}
+
+	$bookmarks = umbfl_get_bookmarks( $user_id );
+
+	if ( count( $bookmarks ) >= UMBFL_FREE_MAX_FOLDERS ) {
+		wp_send_json_error( umbfl_limit_message( 'folders' ) );
+	}
+
+	if ( ! empty( $_POST['is_private'] ) && ! UMBFL_FREE_ALLOW_PRIVATE_FOLDER ) {
+		wp_send_json_error( umbfl_limit_message( 'private' ) );
+	}
+}
+
+/* ============ GUARD 3: BOOKMARK HỒ SƠ NGƯỜI DÙNG ============ */
+
+function umbfl_guard_add_profile() {
+	if ( UMBFL_FREE_MAX_PROFILE_BOOKMARKS <= 0 ) {
+		return; // 0 = không giới hạn.
+	}
+	if ( ! is_user_logged_in() ) {
+		return;
+	}
+	if ( empty( $_POST['_wpnonce'] ) || ! wp_verify_nonce( $_POST['_wpnonce'], 'um_user_bookmarks_new_bookmark' ) ) {
+		return;
+	}
+
+	$user_id = get_current_user_id();
+	if ( umbfl_is_premium( $user_id ) ) {
+		return;
+	}
+
+	$profiles = get_user_meta( $user_id, '_um_user_bookmarks_profiles', true );
+	$profiles = ( ! empty( $profiles ) && is_array( $profiles ) ) ? $profiles : array();
+
+	$profile_id = isset( $_POST['profile_id'] ) ? absint( $_POST['profile_id'] ) : 0;
+
+	// Đã bookmark hồ sơ này rồi → không tăng số lượng → cho qua.
+	if ( $profile_id && isset( $profiles[ $profile_id ] ) ) {
+		return;
+	}
+
+	if ( count( $profiles ) >= UMBFL_FREE_MAX_PROFILE_BOOKMARKS ) {
+		wp_send_json_error( umbfl_limit_message( 'profiles' ) );
+	}
+}
