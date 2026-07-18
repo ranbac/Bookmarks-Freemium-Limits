@@ -1,71 +1,196 @@
 /**
- * UM User Bookmarks – Freemium Limits (PMPro) v2.0.0
+ * UM User Bookmarks – Freemium Limits (PMPro) v2.1.0
  *
- * KIẾN TRÚC AN TOÀN (khác v1.2.0):
- * - 100% logic chỉ chạy trong request admin-ajax (wp_doing_ajax()).
- * - Không hook the_content / the_post / plugins_loaded toàn cục
- *   → không thể xung đột với td-composer / glossary-by-codeat-premium
- *   trong trình soạn thảo bài viết.
- * - Chặn ở priority 1, TRƯỚC handler của plugin (priority 10),
- *   wp_send_json_error() sẽ die nên plugin không bao giờ chạy tiếp.
+ * MỚI so với v2.0.0: cấu hình qua trang cài đặt trong wp-admin
+ * (Cài đặt → Giới hạn Bookmark) thay vì hằng số PHP.
+ * - Checkbox chọn các cấp PMPro được coi là VIP (cấp không tick = Free).
+ * - Ô số cho từng giới hạn của gói Free.
  *
- * Cài qua WPCode: PHP Snippet, chạy "Everywhere" (an toàn vì tự thoát
- * ngay nếu không phải AJAX).
+ * KIẾN TRÚC AN TOÀN (giữ nguyên từ v2.0.0):
+ * - Logic chặn giới hạn 100% chỉ chạy trong request admin-ajax.
+ * - Phần admin chỉ đăng ký 1 trang cài đặt, không hook the_content /
+ *   the_post, không chạy query trong trình soạn thảo bài viết
+ *   → không xung đột td-composer / glossary-by-codeat-premium.
+ * - Chặn ở priority 1, trước handler của plugin (priority 10).
+ *
+ * Cài qua WPCode: PHP Snippet, chạy "Everywhere".
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-/* ============ CẤU HÌNH ============ */
+/* ============ CÀI ĐẶT (lưu trong option umbfl_settings) ============ */
 
-// Số thư mục tối đa cho user Free.
-if ( ! defined( 'UMBFL_FREE_MAX_FOLDERS' ) ) {
-	define( 'UMBFL_FREE_MAX_FOLDERS', 1 );
+/**
+ * Giá trị mặc định khi chưa lưu lần nào.
+ * premium_levels = null nghĩa là CHƯA cấu hình → mọi cấp PMPro active
+ * đều được coi là VIP (an toàn, không chặn nhầm người trả phí).
+ * Sau khi bấm Lưu lần đầu, chỉ các cấp được tick mới là VIP.
+ */
+function umbfl_defaults() {
+	return array(
+		'premium_levels'           => null,
+		'max_folders'              => 1,
+		'max_bookmarks_per_folder' => 20,
+		'max_profile_bookmarks'    => 0,
+		'allow_private_folder'     => 1,
+	);
 }
 
-// Số bookmark tối đa mỗi thư mục cho user Free.
-if ( ! defined( 'UMBFL_FREE_MAX_BOOKMARKS_PER_FOLDER' ) ) {
-	define( 'UMBFL_FREE_MAX_BOOKMARKS_PER_FOLDER', 20 );
+function umbfl_get_settings() {
+	$saved = get_option( 'umbfl_settings', array() );
+	if ( ! is_array( $saved ) ) {
+		$saved = array();
+	}
+	return wp_parse_args( $saved, umbfl_defaults() );
 }
 
-// Số bookmark hồ sơ (profile) tối đa cho user Free. 0 = không giới hạn.
-if ( ! defined( 'UMBFL_FREE_MAX_PROFILE_BOOKMARKS' ) ) {
-	define( 'UMBFL_FREE_MAX_PROFILE_BOOKMARKS', 0 );
+/* ============ TRANG CÀI ĐẶT TRONG WP-ADMIN ============ */
+
+add_action( 'admin_menu', function () {
+	add_options_page(
+		'Giới hạn Bookmark (Freemium)',
+		'Giới hạn Bookmark',
+		'manage_options',
+		'umbfl-settings',
+		'umbfl_render_settings_page'
+	);
+} );
+
+add_action( 'admin_init', function () {
+	register_setting( 'umbfl_group', 'umbfl_settings', array(
+		'type'              => 'array',
+		'sanitize_callback' => 'umbfl_sanitize_settings',
+	) );
+} );
+
+function umbfl_sanitize_settings( $input ) {
+	$input = is_array( $input ) ? $input : array();
+	$out   = array();
+
+	$out['premium_levels'] = ( isset( $input['premium_levels'] ) && is_array( $input['premium_levels'] ) )
+		? array_values( array_unique( array_map( 'absint', $input['premium_levels'] ) ) )
+		: array();
+
+	$out['max_folders']              = max( 1, absint( $input['max_folders'] ?? 1 ) );
+	$out['max_bookmarks_per_folder'] = max( 1, absint( $input['max_bookmarks_per_folder'] ?? 20 ) );
+	$out['max_profile_bookmarks']    = absint( $input['max_profile_bookmarks'] ?? 0 );
+	$out['allow_private_folder']     = empty( $input['allow_private_folder'] ) ? 0 : 1;
+
+	return $out;
 }
 
-// User Free có được tạo thư mục RIÊNG TƯ không? (false = Premium-only)
-if ( ! defined( 'UMBFL_FREE_ALLOW_PRIVATE_FOLDER' ) ) {
-	define( 'UMBFL_FREE_ALLOW_PRIVATE_FOLDER', true );
+function umbfl_render_settings_page() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+
+	$s = umbfl_get_settings();
+
+	$levels = array();
+	if ( function_exists( 'pmpro_getAllLevels' ) ) {
+		$levels = pmpro_getAllLevels( true, true );
+	}
+
+	// Chưa lưu lần nào → tick sẵn tất cả cấp (trừ khi admin bỏ tick rồi lưu).
+	$checked_levels = is_array( $s['premium_levels'] )
+		? array_map( 'absint', $s['premium_levels'] )
+		: array_map( 'absint', wp_list_pluck( $levels, 'id' ) );
+	?>
+	<div class="wrap">
+		<h1>Giới hạn Bookmark (Freemium)</h1>
+		<?php if ( empty( $levels ) ) : ?>
+			<div class="notice notice-warning"><p>Không tìm thấy cấp membership nào của Paid Memberships Pro. Hãy kiểm tra PMPro đã kích hoạt và đã tạo cấp.</p></div>
+		<?php endif; ?>
+		<form method="post" action="options.php">
+			<?php settings_fields( 'umbfl_group' ); ?>
+			<table class="form-table" role="presentation">
+				<tr>
+					<th scope="row">Level VIP:</th>
+					<td>
+						<fieldset>
+							<?php foreach ( $levels as $level ) : $lid = absint( $level->id ); ?>
+								<label style="display:block;margin-bottom:4px;">
+									<input type="checkbox"
+										name="umbfl_settings[premium_levels][]"
+										value="<?php echo esc_attr( $lid ); ?>"
+										<?php checked( in_array( $lid, $checked_levels, true ) ); ?> />
+									<?php echo esc_html( $level->name ); ?> (ID: <?php echo esc_html( $lid ); ?>)
+								</label>
+							<?php endforeach; ?>
+							<p class="description">Tick chọn các cấp độ được coi là <strong>VIP</strong> (không giới hạn bookmark). Cấp độ không tick sẽ bị tính là Free.</p>
+						</fieldset>
+					</td>
+				</tr>
+				<tr>
+					<th scope="row"><label for="umbfl_max_folders">Giới hạn thư mục (Free):</label></th>
+					<td>
+						<input type="number" min="1" step="1" class="small-text"
+							id="umbfl_max_folders"
+							name="umbfl_settings[max_folders]"
+							value="<?php echo esc_attr( $s['max_folders'] ); ?>" />
+						<p class="description">Số thư mục user Free được <strong>tự tạo thêm</strong>, không tính thư mục mặc định (vd "Chung"). Nhập 2 → tổng tối đa 3 thư mục.</p>
+					</td>
+				</tr>
+				<tr>
+					<th scope="row"><label for="umbfl_max_bpf">Giới hạn bookmark/thư mục (Free):</label></th>
+					<td>
+						<input type="number" min="1" step="1" class="small-text"
+							id="umbfl_max_bpf"
+							name="umbfl_settings[max_bookmarks_per_folder]"
+							value="<?php echo esc_attr( $s['max_bookmarks_per_folder'] ); ?>" />
+						<p class="description">Số bookmark tối đa trong mỗi thư mục của user Free.</p>
+					</td>
+				</tr>
+				<tr>
+					<th scope="row"><label for="umbfl_max_profiles">Giới hạn bookmark hồ sơ (Free):</label></th>
+					<td>
+						<input type="number" min="0" step="1" class="small-text"
+							id="umbfl_max_profiles"
+							name="umbfl_settings[max_profile_bookmarks]"
+							value="<?php echo esc_attr( $s['max_profile_bookmarks'] ); ?>" />
+						<p class="description">Số hồ sơ thành viên tối đa user Free được bookmark. Nhập <strong>0</strong> để không giới hạn.</p>
+					</td>
+				</tr>
+				<tr>
+					<th scope="row">Thư mục riêng tư (Free):</th>
+					<td>
+						<label>
+							<input type="checkbox"
+								name="umbfl_settings[allow_private_folder]"
+								value="1"
+								<?php checked( ! empty( $s['allow_private_folder'] ) ); ?> />
+							Cho phép user Free tạo thư mục riêng tư
+						</label>
+						<p class="description">Bỏ tick nếu muốn thư mục riêng tư là tính năng chỉ dành cho VIP.</p>
+					</td>
+				</tr>
+			</table>
+			<?php submit_button( 'Lưu cài đặt' ); ?>
+		</form>
+	</div>
+	<?php
 }
 
-// Các cấp PMPro được coi là Premium. Mảng rỗng = BẤT KỲ cấp active nào.
-// Ví dụ: array( 2, 3 )
-if ( ! defined( 'UMBFL_PREMIUM_LEVELS' ) ) {
-	define( 'UMBFL_PREMIUM_LEVELS', array() );
-}
-
-/* ============ CHỈ ĐĂNG KÝ HOOK TRONG ADMIN-AJAX ============ */
+/* ============ CHỈ ĐĂNG KÝ GUARD TRONG ADMIN-AJAX ============ */
 
 add_action( 'admin_init', function () {
 
 	if ( ! wp_doing_ajax() ) {
-		return; // Không phải AJAX → thoát ngay, không đăng ký gì cả.
+		return;
 	}
 
-	// Chỉ quan tâm 3 action của UM User Bookmarks.
-	$action = isset( $_REQUEST['action'] ) ? sanitize_key( $_REQUEST['action'] ) : '';
+	$action  = isset( $_REQUEST['action'] ) ? sanitize_key( $_REQUEST['action'] ) : '';
 	$guarded = array( 'um_bookmarks_add', 'um_bookmarks_folder_add', 'um_bookmarks_add_profile' );
 	if ( ! in_array( $action, $guarded, true ) ) {
 		return;
 	}
 
-	// Thiếu dependency → để plugin gốc tự xử lý, không chặn gì.
 	if ( ! function_exists( 'UM' ) || ! function_exists( 'pmpro_hasMembershipLevel' ) ) {
 		return;
 	}
 
-	// Priority 1 < 10 (handler của plugin) → ta chạy trước.
 	add_action( 'wp_ajax_um_bookmarks_add', 'umbfl_guard_add_bookmark', 1 );
 	add_action( 'wp_ajax_um_bookmarks_folder_add', 'umbfl_guard_add_folder', 1 );
 	add_action( 'wp_ajax_um_bookmarks_add_profile', 'umbfl_guard_add_profile', 1 );
@@ -74,29 +199,60 @@ add_action( 'admin_init', function () {
 /* ============ HELPER ============ */
 
 /**
- * User có phải Premium không?
+ * User có phải VIP không?
  */
 function umbfl_is_premium( $user_id ) {
 	if ( user_can( $user_id, 'manage_options' ) ) {
-		return true; // Admin luôn không giới hạn.
+		return true;
 	}
 
-	$levels = apply_filters( 'umbfl_premium_levels', UMBFL_PREMIUM_LEVELS );
+	$s      = umbfl_get_settings();
+	$levels = $s['premium_levels'];
+
+	// Chưa cấu hình lần nào → mọi cấp active đều là VIP (an toàn).
+	if ( ! is_array( $levels ) ) {
+		return (bool) pmpro_hasMembershipLevel( null, $user_id );
+	}
 
 	if ( empty( $levels ) ) {
-		// Bất kỳ cấp membership active nào cũng là Premium.
-		return (bool) pmpro_hasMembershipLevel( null, $user_id );
+		return false; // Đã lưu nhưng không tick cấp nào → tất cả là Free.
 	}
 
 	return (bool) pmpro_hasMembershipLevel( $levels, $user_id );
 }
 
-/**
- * Lấy dữ liệu bookmark hiện tại của user.
- */
 function umbfl_get_bookmarks( $user_id ) {
 	$b = get_user_meta( $user_id, '_um_user_bookmarks', true );
 	return ( ! empty( $b ) && is_array( $b ) ) ? $b : array();
+}
+
+/**
+ * Đếm số thư mục do user TỰ TẠO — không tính thư mục mặc định:
+ * - Thư mục tạo bởi "Create default folder" trong cài đặt UM
+ *   (tên lấy từ option um_user_bookmarks_default_folder_name, vd "Chung").
+ * - Thư mục slug 'default' khi bật "Disable folder system for Bookmarks".
+ * Nhờ vậy "Giới hạn thư mục (Free)" = số thư mục user được tạo THÊM
+ * ngoài thư mục mặc định.
+ */
+function umbfl_count_user_folders( $bookmarks, $user_id ) {
+	$exclude = array( 'default' );
+
+	if ( function_exists( 'UM' ) && UM()->options()->get( 'um_user_bookmarks_default_folder' ) ) {
+		$name = UM()->options()->get( 'um_user_bookmarks_default_folder_name' );
+		if ( empty( $name ) ) {
+			$name = __( 'My bookmarks', 'um-user-bookmarks' );
+		}
+		$exclude[] = umbfl_folder_slug( $name, $user_id );
+	}
+
+	$count = 0;
+	foreach ( array_keys( $bookmarks ) as $slug ) {
+		if ( ! in_array( (string) $slug, $exclude, true ) ) {
+			$count++;
+		}
+	}
+
+	return $count;
 }
 
 /**
@@ -110,20 +266,22 @@ function umbfl_folder_slug( $folder_name, $user_id ) {
 }
 
 /**
- * Thông báo lỗi khi vượt giới hạn (filter được).
+ * Thông báo khi vượt giới hạn — chỉ nhắc nâng cấp VIP, không kèm link.
  */
 function umbfl_limit_message( $type ) {
+	$s = umbfl_get_settings();
+
 	switch ( $type ) {
 		case 'folders':
 			$msg = sprintf(
-				'Gói Miễn phí chỉ được tạo tối đa %d thư mục. Vui lòng nâng cấp VIP để tạo thư mục không giới hạn.',
-				UMBFL_FREE_MAX_FOLDERS
+				'Gói Miễn phí chỉ được tự tạo tối đa %d thư mục (không tính thư mục mặc định). Vui lòng nâng cấp VIP để tạo thư mục không giới hạn.',
+				$s['max_folders']
 			);
 			break;
 		case 'bookmarks':
 			$msg = sprintf(
 				'Gói Miễn phí chỉ lưu được tối đa %d bookmark mỗi thư mục. Vui lòng nâng cấp VIP để lưu không giới hạn.',
-				UMBFL_FREE_MAX_BOOKMARKS_PER_FOLDER
+				$s['max_bookmarks_per_folder']
 			);
 			break;
 		case 'private':
@@ -132,7 +290,7 @@ function umbfl_limit_message( $type ) {
 		case 'profiles':
 			$msg = sprintf(
 				'Gói Miễn phí chỉ lưu được tối đa %d hồ sơ. Vui lòng nâng cấp VIP.',
-				UMBFL_FREE_MAX_PROFILE_BOOKMARKS
+				$s['max_profile_bookmarks']
 			);
 			break;
 		default:
@@ -145,7 +303,6 @@ function umbfl_limit_message( $type ) {
 /* ============ GUARD 1: THÊM BOOKMARK (có thể kèm tạo folder mới) ============ */
 
 function umbfl_guard_add_bookmark() {
-	// Nonce sai / chưa login → im lặng, để handler gốc trả lỗi chuẩn của nó.
 	if ( empty( $_POST['_wpnonce'] ) || ! wp_verify_nonce( $_POST['_wpnonce'], 'um_user_bookmarks_new_bookmark' ) ) {
 		return;
 	}
@@ -158,6 +315,7 @@ function umbfl_guard_add_bookmark() {
 		return;
 	}
 
+	$s           = umbfl_get_settings();
 	$is_new      = ! empty( $_POST['is_new'] );
 	$is_private  = ! empty( $_POST['is_private'] );
 	$post_id     = isset( $_POST['post_id'] ) ? absint( $_POST['post_id'] ) : 0;
@@ -166,27 +324,24 @@ function umbfl_guard_add_bookmark() {
 
 	$bookmarks = umbfl_get_bookmarks( $user_id );
 
-	// 1) Tạo folder mới ngay trong lúc thêm bookmark → tính vào giới hạn folder.
 	if ( $is_new && ! isset( $bookmarks[ $folder_slug ] ) ) {
-		if ( count( $bookmarks ) >= UMBFL_FREE_MAX_FOLDERS ) {
+		if ( umbfl_count_user_folders( $bookmarks, $user_id ) >= $s['max_folders'] ) {
 			wp_send_json_error( umbfl_limit_message( 'folders' ) );
 		}
-		if ( $is_private && ! UMBFL_FREE_ALLOW_PRIVATE_FOLDER ) {
+		if ( $is_private && empty( $s['allow_private_folder'] ) ) {
 			wp_send_json_error( umbfl_limit_message( 'private' ) );
 		}
-		return; // Folder mới hợp lệ, bookmark đầu tiên → cho qua.
+		return;
 	}
 
-	// 2) Thêm vào folder có sẵn → kiểm tra số bookmark trong folder đó.
 	if ( isset( $bookmarks[ $folder_slug ]['bookmarks'] ) && is_array( $bookmarks[ $folder_slug ]['bookmarks'] ) ) {
 		$current = $bookmarks[ $folder_slug ]['bookmarks'];
 
-		// Post đã có trong folder → chỉ cập nhật lại, không tăng số lượng → cho qua.
 		if ( $post_id && isset( $current[ $post_id ] ) ) {
-			return;
+			return; // Đã có trong folder → chỉ ghi đè, không tăng số lượng.
 		}
 
-		if ( count( $current ) >= UMBFL_FREE_MAX_BOOKMARKS_PER_FOLDER ) {
+		if ( count( $current ) >= $s['max_bookmarks_per_folder'] ) {
 			wp_send_json_error( umbfl_limit_message( 'bookmarks' ) );
 		}
 	}
@@ -207,13 +362,14 @@ function umbfl_guard_add_folder() {
 		return;
 	}
 
+	$s         = umbfl_get_settings();
 	$bookmarks = umbfl_get_bookmarks( $user_id );
 
-	if ( count( $bookmarks ) >= UMBFL_FREE_MAX_FOLDERS ) {
+	if ( umbfl_count_user_folders( $bookmarks, $user_id ) >= $s['max_folders'] ) {
 		wp_send_json_error( umbfl_limit_message( 'folders' ) );
 	}
 
-	if ( ! empty( $_POST['is_private'] ) && ! UMBFL_FREE_ALLOW_PRIVATE_FOLDER ) {
+	if ( ! empty( $_POST['is_private'] ) && empty( $s['allow_private_folder'] ) ) {
 		wp_send_json_error( umbfl_limit_message( 'private' ) );
 	}
 }
@@ -221,9 +377,6 @@ function umbfl_guard_add_folder() {
 /* ============ GUARD 3: BOOKMARK HỒ SƠ NGƯỜI DÙNG ============ */
 
 function umbfl_guard_add_profile() {
-	if ( UMBFL_FREE_MAX_PROFILE_BOOKMARKS <= 0 ) {
-		return; // 0 = không giới hạn.
-	}
 	if ( ! is_user_logged_in() ) {
 		return;
 	}
@@ -236,17 +389,21 @@ function umbfl_guard_add_profile() {
 		return;
 	}
 
+	$s = umbfl_get_settings();
+	if ( (int) $s['max_profile_bookmarks'] <= 0 ) {
+		return; // 0 = không giới hạn.
+	}
+
 	$profiles = get_user_meta( $user_id, '_um_user_bookmarks_profiles', true );
 	$profiles = ( ! empty( $profiles ) && is_array( $profiles ) ) ? $profiles : array();
 
 	$profile_id = isset( $_POST['profile_id'] ) ? absint( $_POST['profile_id'] ) : 0;
 
-	// Đã bookmark hồ sơ này rồi → không tăng số lượng → cho qua.
 	if ( $profile_id && isset( $profiles[ $profile_id ] ) ) {
-		return;
+		return; // Đã bookmark hồ sơ này → không tăng số lượng.
 	}
 
-	if ( count( $profiles ) >= UMBFL_FREE_MAX_PROFILE_BOOKMARKS ) {
+	if ( count( $profiles ) >= (int) $s['max_profile_bookmarks'] ) {
 		wp_send_json_error( umbfl_limit_message( 'profiles' ) );
 	}
 }
